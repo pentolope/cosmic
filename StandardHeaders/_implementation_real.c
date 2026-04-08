@@ -916,6 +916,151 @@ uint8_t fat_remove_clusters(uint32_t cluster_start,bool set_start_to_end_cluster
 	}
 }
 
+// Return 1 if this byte is valid in SFN (simplified set).
+// (FAT SFN has a larger "allowed" set; this is a safe subset.)
+static uint8_t sfn_clean_char(uint8_t c) {
+    if (c >= 'a' && c <= 'z') c = (uint8_t)(c - ('a' - 'A'));
+    // Disallow control, space, and dot inside components; map to underscore.
+    if (c < 0x21 || c > 0x7E) return '_';
+    switch (c) {
+        case '"': case '*': case '+': case ',': case '/': case ':':
+        case ';': case '<': case '=': case '>': case '?': case '\\':
+        case '[': case ']': case '|': return '_';
+        case '.': case ' ': return '_';
+        default: return c;
+    }
+}
+
+// Build an SFN candidate in 11-byte "NAMEEXT" format (space padded).
+// base/ext are ASCII-ish, already from your sanitized name.
+// If tail_n == 0, tries "plain" 8.3 (no ~n). If tail_n > 0, uses ~n scheme.
+static void build_sfn_candidate_11(const uint8_t *base, uint16_t base_len,
+                                  const uint8_t *ext,  uint16_t ext_len,
+                                  uint32_t tail_n,
+                                  uint8_t out11[11]) {
+    for (int i = 0; i < 11; i++) out11[i] = ' ';
+
+    // Clean extension: first 3 chars
+    for (int i = 0; i < 3 && i < (int)ext_len; i++) {
+        out11[8 + i] = sfn_clean_char(ext[i]);
+    }
+
+    if (tail_n == 0) {
+        // Plain: up to 8 chars
+        int w = 0;
+        for (int i = 0; i < (int)base_len && w < 8; i++) {
+            out11[w++] = sfn_clean_char(base[i]);
+        }
+        // If base ended up empty, put underscore
+        if (out11[0] == ' ') out11[0] = '_';
+        return;
+    }
+
+    // "~n" scheme (Windows-like idea, simpler):
+    // Reserve 2..7 chars depending on digits, so total <= 8.
+    char digits[12];
+    snprintf(digits, sizeof(digits), "%lu", (unsigned long)tail_n);
+    int dlen = (int)strlen(digits);
+
+    // Need at least "~" + digits => (1+dlen) chars at end
+    int prefix_max = 8 - (1 + dlen);
+    if (prefix_max < 1) prefix_max = 1; // keep something
+
+    // Fill prefix from base
+    int w = 0;
+    for (int i = 0; i < (int)base_len && w < prefix_max; i++) {
+        out11[w++] = sfn_clean_char(base[i]);
+    }
+    if (w == 0) out11[w++] = '_';
+
+    // Add "~" + digits
+    out11[w++] = '~';
+    for (int i = 0; i < dlen && w < 8; i++) {
+        out11[w++] = (uint8_t)digits[i];
+    }
+}
+
+// Scan the directory?s raw entries to see if an SFN already exists.
+// Compares only "normal" entries (skips 0x0F LFN entries and deleted/free).
+static bool sfn_exists_in_dir(uint32_t dir_cluster, const uint8_t sfn11[11]) {
+    uint32_t cluster = dir_cluster;
+    uint32_t offset  = 0;
+
+    uint32_t cluster_size = file_system.cluster_size;
+    if (cluster == 0) {
+        if (file_system.isFAT16) {
+            cluster_size = (file_system.cluster_zero_offset - file_system.root_dir_offset) * (uint32_t)512;
+        } else {
+            cluster = file_system.root_dir_cluster;
+        }
+    }
+
+    uint8_t ent[32];
+    while (1) {
+        if (offset >= cluster_size) {
+            offset = 0;
+            if (fat_get_next_cluster(&cluster)) return false; // treat IO as "not found"
+            if (cluster == 0) return false;
+        }
+
+        if (cache_read_at_cluster(cluster, offset, 32, ent)) return false;
+
+        // End marker: 0x00 means no more entries in this directory
+        if (ent[0] == 0x00) return false;
+
+        // Skip deleted
+        if (ent[0] != 0xE5) {
+            // Skip LFN entries
+            if (ent[11] != 0x0F) {
+                bool match = true;
+                for (int i = 0; i < 11; i++) {
+                    if (ent[i] != sfn11[i]) { match = false; break; }
+                }
+                if (match) return true;
+            }
+        }
+
+        offset += 32;
+    }
+}
+
+// Produce a unique SFN for this name in this directory.
+// Writes 11-byte SFN into out11.
+static void make_unique_sfn_11(uint32_t dir_cluster, const uint8_t *name, uint16_t name_len, uint8_t out11[11]) {
+    // Split base/ext on last '.'
+    int last_dot = -1;
+    for (int i = 1; i < (int)name_len; i++) { // start at 1 so ".foo" isn't treated as ext-only
+        if (name[i] == '.') last_dot = i;
+    }
+
+    const uint8_t *base = name;
+    uint16_t base_len = name_len;
+    const uint8_t *ext = (const uint8_t*)"";
+    uint16_t ext_len = 0;
+
+    if (last_dot >= 0) {
+        base_len = (uint16_t)last_dot;
+        ext = name + last_dot + 1;
+        ext_len = (uint16_t)(name_len - (last_dot + 1));
+        if (ext_len > 3) ext_len = 3; // we only use first 3 anyway
+    }
+
+    // 1) Try plain 8.3 (tail_n=0)
+    build_sfn_candidate_11(base, base_len, ext, ext_len, 0, out11);
+
+    // If it exists (or if you *always* want ~n for LFN), fall back to ~n.
+    if (!sfn_exists_in_dir(dir_cluster, out11)) return;
+
+    // 2) Try ~1.. until unique
+    for (uint32_t n = 1; n < 1000000UL; n++) {
+        build_sfn_candidate_11(base, base_len, ext, ext_len, n, out11);
+        if (!sfn_exists_in_dir(dir_cluster, out11)) return;
+    }
+
+    // Extremely unlikely; last resort: fixed pattern (still should be unique if directory isn't insane)
+    build_sfn_candidate_11((const uint8_t*)"FILE", 4, (const uint8_t*)"BIN", 3, 999999UL, out11);
+}
+
 
 /*
 ffo should not be targeting a "." or ".." entry (or have that name).
@@ -950,7 +1095,7 @@ uint8_t fat_write_directory_entry(struct Folder_File_Object* ffo, bool stop_afte
 	}
 	if ((name[0]==0) | (name[0]=='.' & name[1]==0) | (name[0]=='.' & name[1]=='.' & name[2]==0) | ffo->is_target_root) return 1;
 	const uint16_t name_len=strlen((const char*)name);
-	const uint16_t entry_count_needed=((name_len+12)/13)+1;
+	const uint16_t entry_count_needed=(name_len/13)+2;
 	if (name_len>256 | name_len==0 | entry_count_needed<2) return 1; // I don't think this could be possible anyway at this point, but just to make sure
 	const uint32_t cluster_size=(ffo->parent_folder_entrance_cluster==0 & file_system.isFAT16)?file_system.fat16_root_max:file_system.cluster_size;
 	uint32_t directory_entry_cluster_walk;
@@ -1036,31 +1181,18 @@ uint8_t fat_write_directory_entry(struct Folder_File_Object* ffo, bool stop_afte
 			}
 		}
 	}
-	{ // 8.3 name/entry generation. I do not verify that there is no duplicate 8.3 names, because what usable system doesn't use LFN anyway?
-		uint8_t c;
-		uint16_t i=0;
-		uint16_t p=0;
-		while ((c=name[++i])){
-			if (c=='.') p=i;
+	{ // 8.3 name/entry generation (collision-safe)
+		uint8_t sfn11[11];
+		make_unique_sfn_11(ffo->parent_folder_entrance_cluster, name, name_len, sfn11);
+
+		// Copy into buffer0
+		for (int i = 0; i < 11; i++){
+			buffer0[i] = sfn11[i];
 		}
-		if (p>250) p=250;
-		buffer0[ 0]=(name[0]==' ' | name[0]=='.')?'_':name[0];
-		buffer0[ 6]='~';
-		buffer0[ 7]='1';
-		buffer0[ 8]=name[p+1];
-		buffer0[ 8]=(name_len>(p+1))?((buffer0[ 8]==' ' | buffer0[ 8]=='.')?'_':buffer0[ 8]):' ';
-		buffer0[ 9]=name[p+2];
-		buffer0[ 9]=(name_len>(p+2))?((buffer0[ 9]==' ' | buffer0[ 9]=='.')?'_':buffer0[ 9]):' ';
-		buffer0[10]=name[p+3];
-		buffer0[10]=(name_len>(p+3))?((buffer0[10]==' ' | buffer0[10]=='.')?'_':buffer0[10]):' ';
-		for (i=1;i<6;i++){
-			buffer0[i]=(name_len>i & p>i)?((name[i]==' ' | name[i]=='.')?'_':name[i]):' ';
-		}
-		for (i=0;i<11;i++){
-			if (buffer0[i]>='a' & buffer0[i]<='z') buffer0[i]-='a'-'A';
-		}
-		buffer0[11]=ffo->target.attributes;
-		buffer0[12]=0;
+
+		buffer0[11] = ffo->target.attributes;
+		buffer0[12] = 0;
+
 		// time/date values below
 		buffer0[13]=0;
 		buffer0[14]=0;
@@ -1069,12 +1201,12 @@ uint8_t fat_write_directory_entry(struct Folder_File_Object* ffo, bool stop_afte
 		buffer0[17]=0;
 		buffer0[18]=80;
 		buffer0[19]=1;
-		
+
 		buffer0[22]=0;
 		buffer0[23]=0;
 		buffer0[24]=80;
 		buffer0[25]=1;
-		// time/date values above
+
 		if (file_system.isFAT16){
 			buffer0[20]=0;
 			buffer0[21]=0;
@@ -1108,10 +1240,8 @@ uint8_t fat_write_directory_entry(struct Folder_File_Object* ffo, bool stop_afte
 				buffer1[char_mapping[pi]+1]=0;
 			}
 		} else {
-			if (i==1){
-				for (pi=0;pi<13;pi++){
-					buffer1[char_mapping[pi]+1]=0;
-				}
+			for (pi=0;pi<13;pi++){
+				buffer1[char_mapping[pi]+1]=0;
 			}
 			for (pi=0;pi<13;pn++,pi++){
 				buffer1[char_mapping[pi]]=name[pn];
@@ -1150,7 +1280,17 @@ uint8_t fat_write_target_file(struct Folder_File_Object* ffo, const uint8_t* buf
 	if (ffo->target.walking_position > ffo->target.file_size) return 3;
 	if (buffer_len==0) return 2;
 	if ((((buffer_len>>1)+(ffo->target.walking_position>>1)+((buffer_len&1)&(ffo->target.walking_position&1)))&0x80000000)!=0) return 8;
-	if (ffo->target.entrance_cluster==0 | !ffo->target.is_open_for_writing) return 4;
+	if (!ffo->target.is_open_for_writing) return 4;
+	if (ffo->target.entrance_cluster==0){
+		ffo->target.walking_cluster=0;
+		uint8_t res=fat_add_clusters(&ffo->target.entrance_cluster,1);
+		if (res!=0){
+			ffo->target.entrance_cluster=0;
+			return res;
+		}
+		ffo->target.walking_cluster=ffo->target.entrance_cluster;
+	}
+	if (ffo->target.entrance_cluster==0) return 4;
 	const uint32_t initial_offset = ffo->target.walking_position % file_system.cluster_size;
 	if (ffo->target.walking_position!=0 & ffo->target.walking_position==ffo->target.file_size & ffo->target.walking_cluster==0 & initial_offset==0){
 		ffo->target.walking_position--;
@@ -1272,27 +1412,11 @@ No concurrent file access checks are performed. Multiple write handles should be
 
 return values:
 0-success
-1-ffo is not valid for this function
-2-could not write directory entry due to no space on disk (this could also occur if there is no space left on the fat16 root directory)
-3-io error prevented completion
-4-internal error
 */
 uint8_t fat_open_file(struct Folder_File_Object* ffo, bool open_for_writing){
 	ffo->target.walking_position=0;
 	ffo->target.is_open_for_writing=open_for_writing;
-	if (ffo->target.entrance_cluster==0){
-		ffo->target.walking_cluster=0;
-		uint8_t res=fat_add_clusters(&ffo->target.entrance_cluster,1);
-		if (res!=0){
-			ffo->target.is_open_for_writing=0;
-			ffo->target.entrance_cluster=0;
-			return res;
-		}
-		ffo->target.walking_cluster=ffo->target.entrance_cluster;
-		res=fat_write_directory_entry(ffo,0); // needs to write on open because the file had no cluster
-		if (res!=0) ffo->target.is_open_for_writing=0;
-		return res;
-	}
+	ffo->target.walking_cluster=ffo->target.entrance_cluster;
 	return 0;
 }
 
@@ -1349,7 +1473,6 @@ uint8_t fat_delete_object(struct Folder_File_Object* ffo){
 	memset(ffo,0,sizeof(struct Folder_File_Object));
 	return 0;
 }
-
 
 
 
@@ -1673,7 +1796,10 @@ FILE* fopen(const char* pathname, const char* mode){
 						case 1:
 						case 4:
 						ffo->target.file_size=0;
-						// currently, the clusters allocated to that file are not cleared. That probably should be performed but it's not technically required (I think...).
+						if (ffo->target.entrance_cluster!=0){
+							fat_remove_clusters(ffo->target.entrance_cluster,0);
+							ffo->target.entrance_cluster=0;
+						}
 						break;
 						case 2:
 						case 5:
