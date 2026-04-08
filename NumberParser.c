@@ -210,63 +210,89 @@ void parseNumber(struct NumberParseResult* numberParseResult,const char* string,
 		uint8_t requiredType; // this has similiar codes as suffixType (requiredType==1 is int)
 		uint8_t finalType; // this has similiar codes as suffixType    (finalType==1 is int)
 		if (endIndex!=endWithoutSuffix){
+			#if 0
+			// TODO: fix cosmic, this should work
+			/*
+			And this should work too
+Error: escape sequence not in octal range
+  Location in preprocessed input  :
+  {6, {'l','l','u','\0'}},
+                    ^
+  Original file name is: NumberParser.c
+  Location in original file :247:22:
+  {6, {'l','l','u','\0'}},
+                    ^
+			*/
+			static const struct {
+				uint8_t suffixType;
+				char suffix[4];
+			} suffixes[] = {
+				{6,"llu"},
+				{6,"LLu"},
+				{6,"llU"},
+				{6,"LLU"},
+				{6,"ull"},
+				{6,"uLL"},
+				{6,"Ull"},
+				{6,"ULL"},
+				{5,"lu"},
+				{5,"Lu"},
+				{5,"lU"},
+				{5,"LU"},
+				{5,"ul"},
+				{5,"uL"},
+				{5,"Ul"},
+				{5,"UL"},
+				{4,"ll"},
+				{4,"LL"},
+				{3,"l"},
+				{3,"L"},
+				{2,"u"},
+				{2,"U"},
+			};
+			#else
+			static const struct {
+				uint8_t suffixType;
+				char suffix[4];
+			} suffixes[] = {
+				{6, {'l','l','u'}},
+				{6, {'L','L','u'}},
+				{6, {'l','l','U'}},
+				{6, {'L','L','U'}},
+				{6, {'u','l','l'}},
+				{6, {'u','L','L'}},
+				{6, {'U','l','l'}},
+				{6, {'U','L','L'}},
+				{5, {'l','u'}},
+				{5, {'L','u'}},
+				{5, {'l','U'}},
+				{5, {'L','U'}},
+				{5, {'u','l'}},
+				{5, {'u','L'}},
+				{5, {'U','l'}},
+				{5, {'U','L'}},
+				{4, {'l','l'}},
+				{4, {'L','L'}},
+				{3, {'l'}},
+				{3, {'L'}},
+				{2, {'u'}},
+				{2, {'U'}}
+			};
+			#endif
+			suffixType=9;
+			char suffix[4] = {0};
 			int32_t lengthOfSuffix = endIndex-endWithoutSuffix;
-			char firstCharacter = string[endWithoutSuffix];
-			bool isCapitals = firstCharacter>='A' & firstCharacter<='Z';
-			char suffix[3];
-			suffix[0]=firstCharacter;
-			if (lengthOfSuffix==1){
-				if (isCapitals){
-					if (suffix[0]=='U'){
-						suffixType=2;
-					} else if (suffix[0]=='L'){
-						suffixType=3;
-					} else {
-						suffixType=9;
-					}
-				} else {
-					if (suffix[0]=='u'){
-						suffixType=2;
-					} else if (suffix[0]=='l'){
-						suffixType=3;
-					} else {
-						suffixType=9;
-					}
-				}
-			} else if (lengthOfSuffix==2){
-				suffix[1]=string[endWithoutSuffix+1];
-				if (isCapitals){
-					if (suffix[0]=='L' & suffix[1]=='U'){
-						suffixType=5;
-					} else if (suffix[0]=='L' & suffix[1]=='L'){
-						suffixType=4;
-					} else {
-						suffixType=9;
-					}
-				} else {
-					if (suffix[0]=='l' & suffix[1]=='u'){
-						suffixType=5;
-					} else if (suffix[0]=='l' & suffix[1]=='l'){
-						suffixType=4;
-					} else {
-						suffixType=9;
-					}
-				}
-			} else if (lengthOfSuffix==3){
-				suffix[1]=string[endWithoutSuffix+1];
-				suffix[2]=string[endWithoutSuffix+2];
-				if (isCapitals){
-					if (suffix[0]=='L' & suffix[1]=='L' & suffix[2]=='U'){
-						suffixType=6;
-					} else {
-						suffixType=9;
-					}
-				} else {
-					if (suffix[0]=='l' & suffix[1]=='l' & suffix[2]=='u'){
-						suffixType=6;
-					} else {
-						suffixType=9;
-					}
+			switch (lengthOfSuffix){
+				case 3:
+					suffix[2]=string[endWithoutSuffix+2];
+				case 2:
+					suffix[1]=string[endWithoutSuffix+1];
+				case 1:
+					suffix[0]=string[endWithoutSuffix+0];
+			}
+			for (uint16_t i=0;i<sizeof(suffixes)/sizeof(suffixes[0]);i++){
+				if (0 == strcmp(suffix,suffixes[i].suffix)){
+					suffixType = suffixes[i].suffixType;
 				}
 			}
 		}
