@@ -13,8 +13,8 @@
 #include <string.h>
 
 #define SDL_MAIN_HANDLED
-#include <SDL.h>
-#include <windows.h>
+#include <SDL3/SDL_main.h>
+#include <SDL3/SDL.h>
 
 #include <stdnoreturn.h>
 
@@ -90,16 +90,16 @@ noreturn void bye(void){
 	
 	if (globalSDL_Information.isSLD_initialized){
 		if (globalSDL_Information.hasPixelBeenWritten){
-			if (globalSDL_Information.event.type != SDL_QUIT){
-				printf("Waiting for SDL_QUIT event...\n");
+			if (globalSDL_Information.event.type != SDL_EVENT_QUIT){
+				printf("Waiting for SDL_EVENT_QUIT...\n");
 				fflush(stdout);
 				do {
-					Sleep(15);
+					SDL_Delay(15);
 					SDL_PollEvent(&globalSDL_Information.event);
-				} while (globalSDL_Information.event.type != SDL_QUIT);
+				} while (globalSDL_Information.event.type != SDL_EVENT_QUIT);
 			}
 		} else {
-			printf("All pixels never left the initialized state. Therefore not waiting for SDL_QUIT event.\n");
+			printf("All pixels never left the initialized state. Therefore not waiting for SDL_EVENT_QUIT.\n");
 		}
 		SDL_Quit();
 	}
@@ -123,7 +123,11 @@ void setVisualPixel(uint32_t a, unsigned v){
 		b |=(b>>2)|(b>>4)|(b>>6);
 		const SDL_Rect rect={.x=(a%640u)*globalSDL_Information.windowSize.sizeOfUnit+1,.y=((a/640u)%480u)*globalSDL_Information.windowSize.sizeOfUnit+1,.h=globalSDL_Information.windowSize.sizeOfUnit,.w=globalSDL_Information.windowSize.sizeOfUnit};
 		globalSDL_Information.rectToUpdate[globalSDL_Information.countOfRectToUpdate++]=rect;
-		SDL_FillRect(globalSDL_Information.surfaceOnWindow,&rect,SDL_MapRGB(globalSDL_Information.surfaceOnWindow->format, r, g, b));
+		SDL_Surface *s = globalSDL_Information.surfaceOnWindow;
+		const SDL_PixelFormatDetails *fmt = SDL_GetPixelFormatDetails(s->format);
+		const SDL_Palette *pal = SDL_GetSurfacePalette(s);  // can be NULL
+		uint32_t px = SDL_MapRGB(fmt, pal, r, g, b);
+		SDL_FillSurfaceRect(s, &rect, px);
 	}
 }
 
@@ -182,21 +186,24 @@ void performUpdateVGAtoSDL(){
 
 
 void initializeSDL(){
-	if (SDL_Init(SDL_INIT_VIDEO)!=0){
+	SDL_SetMainReady();
+	if (!SDL_Init(SDL_INIT_VIDEO)){
 		printf("Error initializing SDL: %s\n", SDL_GetError());
 		bye();
 	}
 	globalSDL_Information.window = SDL_CreateWindow("Sim",
-		SDL_WINDOWPOS_CENTERED,
-		SDL_WINDOWPOS_CENTERED,
 		globalSDL_Information.windowSize.width*globalSDL_Information.windowSize.sizeOfUnit+2,
 		globalSDL_Information.windowSize.height*globalSDL_Information.windowSize.sizeOfUnit+2,
 		0
 	);
-	globalSDL_Information.surfaceOnWindow = SDL_GetWindowSurface(globalSDL_Information.window);
+	SDL_Surface *s = SDL_GetWindowSurface(globalSDL_Information.window);
+	globalSDL_Information.surfaceOnWindow = s;
 	
 	const SDL_Rect fullRect={.x=0,.y=0,.h=globalSDL_Information.windowSize.height*globalSDL_Information.windowSize.sizeOfUnit+2,.w=globalSDL_Information.windowSize.width*globalSDL_Information.windowSize.sizeOfUnit+2};
-	SDL_FillRect(globalSDL_Information.surfaceOnWindow,&fullRect,SDL_MapRGB(globalSDL_Information.surfaceOnWindow->format, 0, 0, 0));
+	const SDL_PixelFormatDetails *fmt = SDL_GetPixelFormatDetails(s->format);
+	const SDL_Palette *pal = SDL_GetSurfacePalette(s);  // can be NULL
+	uint32_t px = SDL_MapRGB(fmt, pal, 0, 0, 0);
+	SDL_FillSurfaceRect(s, &fullRect, px);
 	SDL_UpdateWindowSurfaceRects(globalSDL_Information.window,&fullRect,1);
 	globalSDL_Information.rectToUpdate=calloc(globalSDL_Information.windowSize.width*globalSDL_Information.windowSize.height,sizeof(SDL_Rect));
 	globalSDL_Information.memoryState=calloc(20480,sizeof(uint8_t));
@@ -289,7 +296,6 @@ void initializeSDL(){
 	fclose(mif_file);
 	if (!hit_begin){
 		printf("Error initializing memory for VGA text mode simulator: InitVGA.mif file is invalid [never found begin]\n");
-		fclose(mif_file);
 		bye();
 	}
 	globalSDL_Information.isMemoryStateDirty=true;
@@ -1015,13 +1021,13 @@ void fullExecute(){
 		if (globalSDL_Information.eventPullCountdown--==0){
 			if (SDL_PollEvent(&globalSDL_Information.event)){
 				globalSDL_Information.eventPullCountdown=16;
-				if (globalSDL_Information.event.type == SDL_QUIT){
+				if (globalSDL_Information.event.type == SDL_EVENT_QUIT){
 					printf("Premature Exit Initiated...\n");
 					bye();
 				}
-				if ((globalSDL_Information.event.type==SDL_KEYDOWN || globalSDL_Information.event.type==SDL_KEYUP)){
-					if (globalSDL_Information.event.type==SDL_KEYDOWN){
-						switch (globalSDL_Information.event.key.keysym.scancode){
+				if ((globalSDL_Information.event.type==SDL_EVENT_KEY_DOWN || globalSDL_Information.event.type==SDL_EVENT_KEY_UP)){
+					if (globalSDL_Information.event.type==SDL_EVENT_KEY_DOWN){
+						switch (globalSDL_Information.event.key.scancode){
 							case SDL_SCANCODE_0:ps2AddBytes((const uint8_t[]){0x45,0});break;
 							case SDL_SCANCODE_1:ps2AddBytes((const uint8_t[]){0x16,0});break;
 							case SDL_SCANCODE_2:ps2AddBytes((const uint8_t[]){0x1E,0});break;
@@ -1102,7 +1108,7 @@ void fullExecute(){
 							// don't care about other keys
 						}
 					} else {
-						switch (globalSDL_Information.event.key.keysym.scancode){
+						switch (globalSDL_Information.event.key.scancode){
 							case SDL_SCANCODE_0:ps2AddBytes((const uint8_t[]){0xF0,0x45,0});break;
 							case SDL_SCANCODE_1:ps2AddBytes((const uint8_t[]){0xF0,0x16,0});break;
 							case SDL_SCANCODE_2:ps2AddBytes((const uint8_t[]){0xF0,0x1E,0});break;
