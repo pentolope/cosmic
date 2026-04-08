@@ -1,5 +1,5 @@
-f1=open('a1.out','rb')
-f2=open('a2.out','rb')
+f1=open('cosmic.app','rb')
+f2=open('cosmic_self.app','rb')
 s1=f1.read()
 s2=f2.read()
 b=s1==s2
